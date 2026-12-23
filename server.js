@@ -78,20 +78,11 @@ function setCachedSearch(query, items) {
 /* ---- Small TTL cache for yt-dlp resolved stream metadata ---- */
 
 const STREAM_URL_TTL_MS = 10 * 60 * 1000; // resolved URLs are valid ~6h; 10 min is safe
+const STREAM_RESOLVE_TIMEOUT_MS = 15000;
+const STREAM_START_TIMEOUT_MS = 30000;
 const streamUrlCache = new Map(); // videoId -> { url, isHls, expiresAt }
 
-/**
- * Resolve the best browser-playable stream for a video.
- *
- * YouTube reality (2026):
- *  - Progressive (single-file) URLs now require PO tokens and return 403 when
- *    fetched server-side. HLS manifest URLs are exempt.
- *  - Both VOD and live streams expose HLS variants (VOD HLS = full file,
- *    live HLS = growing playlist).
- *
- * Strategy: always resolve the best HLS variant and remux to fragmented MP4
- * via ffmpeg on the fly. Works identically for VOD and live.
- */
+// Resolve a browser-playable format when the upstream offers one anonymously.
 async function resolveStream(videoId) {
   const cached = streamUrlCache.get(videoId);
   if (cached && Date.now() < cached.expiresAt) {
@@ -101,19 +92,11 @@ async function resolveStream(videoId) {
   const raw = await youtubedl(`https://www.youtube.com/watch?v=${videoId}`, {
     dumpJson: true,
     noWarnings: true,
-    preferFreeFormats: true,
-    // Always prefer HLS: progressive URLs now require PO tokens and 403 when
-    // fetched server-side. HLS URLs are exempt.
-    format: 'b[protocol=m3u8_native]/b[protocol=https]/b',
-    // web_safari client serves PO-token-free URLs with HLS variants for both
-    // VODs and live streams; other clients are fallbacks when Safari's is
-    // throttled. Default clients gate progressive URLs behind PO tokens which
-    // we cannot generate server-side.
-    extractorArgs: 'youtube:player_client=web_safari,tv,web_music,mweb',
-    // yt-dlp needs a JS runtime for YouTube extraction; without it the
-    // resolved googlevideo URLs return 403.
-    jsRuntimes: 'node',
-  });
+    ignoreConfig: true,
+    noPlaylist: true,
+    noJsRuntimes: true,
+    format: 'b[protocol=https][ext=mp4]/b[protocol=m3u8_native][ext=mp4]/b[protocol=https]',
+  }, { timeout: STREAM_RESOLVE_TIMEOUT_MS });
   if (raw?.url == null) {
     throw new Error('No playable format found');
   }
@@ -197,68 +180,61 @@ app.get('/api/proxy-image', async (req, res) => {
 const STREAM_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const FORWARD_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
 
-function buildUpstreamHeaders(rangeHeader) {
-  return {
-    ...(rangeHeader ? { Range: rangeHeader } : {}),
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
-  };
-}
-
 function pickUpstreamHeaders(upstream) {
   const headers = {};
   for (const h of FORWARD_HEADERS) {
     const v = upstream.headers.get(h);
     if (v) headers[h] = v;
   }
-  if (!headers['accept-ranges']) headers['accept-ranges'] = 'bytes';
   if (!headers['content-type']) headers['content-type'] = 'video/mp4';
   headers['cache-control'] = 'no-store';
   return headers;
 }
 
-async function pipeUpstream(req, res, upstreamUrl, rangeHeader) {
-  const upstream = await fetch(upstreamUrl, {
-    headers: buildUpstreamHeaders(rangeHeader),
-    redirect: 'follow',
-    signal: AbortSignal.timeout(30000),
-  });
+async function pipeUpstream(res, upstreamUrl, rangeHeader) {
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  const startupTimeout = setTimeout(() => controller.abort(), STREAM_START_TIMEOUT_MS).unref();
+  let upstream;
+  try {
+    upstream = await fetch(upstreamUrl, {
+      headers: rangeHeader ? { Range: rangeHeader } : {},
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(startupTimeout);
+  }
 
-  if (!upstream.ok && upstream.status !== 206) {
+  if (upstream.status === 416) {
+    await upstream.body?.cancel();
+    const headers = pickUpstreamHeaders(upstream);
+    delete headers['content-length'];
+    res.writeHead(416, headers).end();
+    return;
+  }
+
+  if (!upstream.ok || !upstream.body) {
+    await upstream.body?.cancel();
     console.error('[Server] Upstream stream error:', upstream.status);
-    res.status(502).send('Upstream stream error');
+    res.status(502).send('Proxy stream unavailable');
     return;
   }
 
   res.writeHead(upstream.status === 206 ? 206 : 200, pickUpstreamHeaders(upstream));
-
-  if (!upstream.body) {
-    res.end();
-    return;
-  }
-
   const nodeStream = Readable.fromWeb(upstream.body);
-  nodeStream.pipe(res);
   nodeStream.on('error', (err) => {
+    if (res.destroyed) return;
     console.error('[Server] Stream pipe error:', err.message);
-    res.end();
+    res.destroy();
   });
-  req.on('close', () => {
-    nodeStream.destroy();
-  });
+  nodeStream.pipe(res);
 }
 
 /**
  * Live streams resolve to HLS manifests which Chrome/Firefox cannot play
  * natively. Remux HLS -> fragmented MP4 on the fly with ffmpeg and pipe it.
  */
-function pipeLiveStream(res, req, hlsUrl) {
-  res.writeHead(200, {
-    'content-type': 'video/mp4',
-    'cache-control': 'no-store',
-    'accept-ranges': 'none',
-  });
-
+function pipeLiveStream(res, hlsUrl) {
   const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
   const ffmpeg = spawn(
     ffmpegPath,
@@ -275,13 +251,31 @@ function pipeLiveStream(res, req, hlsUrl) {
     { stdio: ['ignore', 'pipe', 'ignore'] },
   );
 
-  ffmpeg.stdout.pipe(res);
-  ffmpeg.on('error', (err) => {
-    console.error('[Server] ffmpeg spawn failed:', err.message);
-    if (!res.headersSent) res.status(502).send('Live streaming unavailable');
-    else res.end();
+  const startupTimeout = setTimeout(() => ffmpeg.kill('SIGKILL'), STREAM_START_TIMEOUT_MS).unref();
+  ffmpeg.stdout.once('data', () => {
+    clearTimeout(startupTimeout);
+    res.writeHead(200, {
+      'content-type': 'video/mp4',
+      'cache-control': 'no-store',
+      'accept-ranges': 'none',
+    });
   });
-  req.on('close', () => {
+  ffmpeg.stdout.pipe(res, { end: false });
+  ffmpeg.once('error', (err) => {
+    console.error('[Server] ffmpeg spawn failed:', err.message);
+  });
+  ffmpeg.once('close', (code) => {
+    clearTimeout(startupTimeout);
+    if (res.destroyed) return;
+    if (!res.headersSent) {
+      res.status(502).send('Proxy stream unavailable');
+    } else if (code === 0) {
+      res.end();
+    } else {
+      res.destroy();
+    }
+  });
+  res.once('close', () => {
     ffmpeg.kill('SIGKILL');
   });
 }
@@ -296,22 +290,30 @@ app.get('/api/stream', async (req, res) => {
   try {
     stream = await resolveStream(videoId);
   } catch (err) {
+    if (res.destroyed) return;
     console.error('[Server] Video stream resolve failed:', err.message);
-    return res.status(500).send('Failed to resolve video stream');
+    return res.status(502).send('Proxy playback unavailable. Use direct mode.');
   }
 
+  if (res.destroyed) return;
+  res.once('finish', () => {
+    if (res.statusCode >= 500 && streamUrlCache.get(videoId) === stream) {
+      streamUrlCache.delete(videoId);
+    }
+  });
   try {
     if (stream.isHls) {
-      pipeLiveStream(res, req, stream.url);
+      pipeLiveStream(res, stream.url);
     } else {
-      await pipeUpstream(req, res, stream.url, req.headers.range);
+      await pipeUpstream(res, stream.url, req.headers.range);
     }
   } catch (err) {
+    if (res.destroyed) return;
     console.error('[Server] Stream proxy failed:', err.message);
     if (!res.headersSent) {
-      res.status(502).send('Stream proxy failed');
+      res.status(502).send('Proxy stream unavailable');
     } else {
-      res.end();
+      res.destroy();
     }
   }
 });

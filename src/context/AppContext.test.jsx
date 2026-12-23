@@ -52,6 +52,20 @@ describe('AppContext', () => {
     expect(result.current.history[0].id).toBe('abc12345678');
   });
 
+  it('removes the previous title from the share URL when playing a video without a title', () => {
+    window.history.replaceState(null, '', '/?v=abc12345678&t=First+video&view=compact');
+    const { result } = renderHook(() => useApp(), { wrapper });
+
+    act(() => {
+      result.current.handlePlay('def12345678', 'video');
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get('v')).toBe('def12345678');
+    expect(params.has('t')).toBe(false);
+    expect(params.get('view')).toBe('compact');
+  });
+
   it('history dedupes by id and caps at 50', () => {
     const { result } = renderHook(() => useApp(), { wrapper });
     act(() => {

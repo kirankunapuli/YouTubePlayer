@@ -20,7 +20,7 @@ function Player() {
   const { id: videoId, type, title } = currentVideo;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [proxyAttempt, setProxyAttempt] = useState(0);
 
   // Reset loading/error state when the video changes — derived from a key-like
   // signature instead of calling setState inside an effect.
@@ -97,8 +97,7 @@ function Player() {
       >
         {streamProxy ? (
           <video
-            ref={videoRef}
-            key={safeVideoId}
+            key={`${safeVideoId}-${proxyAttempt}`}
             src={`/api/stream?id=${safeVideoId}`}
             controls
             autoPlay
@@ -159,13 +158,24 @@ function Player() {
               padding: '1rem',
             }}
           >
-            <p style={{ margin: 0 }}>⚠ Failed to load video in proxy mode.</p>
-            <p style={{ margin: 0, fontSize: '0.85rem', opacity: 0.7 }}>
-              Try a lower quality or switch to direct mode.
-            </p>
-            <button type="button" className="btn-primary" onClick={() => setError(false)}>
-              Retry
-            </button>
+            <p style={{ margin: 0 }}>This video couldn’t start in proxy mode.</p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '0.75rem' }}>
+              <button type="button" className="btn-primary" onClick={toggleStreamProxy}>
+                Use direct mode
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => {
+                setError(false);
+                setLoading(true);
+                setProxyAttempt(attempt => attempt + 1);
+              }}>
+                Retry proxy
+              </button>
+              {safeType === 'video' && (
+                <a className="btn-ghost" href={`https://www.youtube.com/watch?v=${safeVideoId}`} target="_blank" rel="noopener noreferrer">
+                  Open on YouTube
+                </a>
+              )}
+            </div>
           </div>
         )}
       </div>

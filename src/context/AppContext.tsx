@@ -98,6 +98,7 @@ function syncVideoToUrl(video: CurrentVideo) {
     if (video.id && video.type === 'video') {
       url.searchParams.set('v', video.id);
       if (video.title) url.searchParams.set('t', video.title);
+      else url.searchParams.delete('t');
     } else {
       url.searchParams.delete('v');
       url.searchParams.delete('t');
