@@ -27,6 +27,11 @@
     "youtube-dl-exec": "^3.1.6",
     "youtube-sr": "^4.3.12"
   },
+  "overrides": {
+    "workbox-build": {
+      "glob": "^14.0.9"
+    }
+  },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@testing-library/jest-dom": "^6.9.1",
